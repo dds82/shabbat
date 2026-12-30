@@ -224,6 +224,17 @@ void resetData() {
     state.eventList = null
     state.nextEventTime = null
     state.pendingRabbinicalHolidays = null
+    state.lookAhead = false
+    state.lastTriggeredEventTime = null
+}
+
+void recordTriggeredEvent() {
+    if (!state.nextEventTest && state.nextEventTime != null) {
+        Date firedEvent = objectToDateTime(state.nextEventTime)
+        if (firedEvent != null) {
+            state.lastTriggeredEventTime = firedEvent.getTime()
+        }
+    }
 }
 
 def configure() {
@@ -297,6 +308,9 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         cal.setTimeInMillis(state.timeOverride)
     
     int year = cal.get(Calendar.YEAR)
+	if (state.lookAhead != null && state.lookAhead) {
+		year++
+	}
     
     switch (geo) {
         case "pos":
@@ -309,6 +323,9 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         
         default:
             log.error "Could not determine location, no zip code or latitude/longitude/time zone is configured on the Hub"
+			synchronized (fetchInProgress) {
+                fetchInProgress.remove(device.id)
+            }
             return
     }
     
@@ -318,7 +335,24 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         log.debug "url is " + url
     
     Map data = [test: testEventType, delay: testEventDelay, holiday: testHoliday]
-    httpGet(url, {response -> scheduleUpdater(response, data)})
+	
+	try {
+		httpGet(url, {response -> scheduleUpdater(response, data)})
+	}
+	catch (Exception e) {
+		log.error "Error fetching schedule data: ${e}"
+		synchronized (fetchInProgress) {
+			fetchInProgress.remove(device.id)
+		}
+
+		state.lookAhead = false
+		state.expectEmptyList = true
+
+		if (debugLogging)
+			log.debug "Scheduling refetch in 30 minutes"
+
+		runIn(30 * 60, fetchSchedule)
+	}
 }
 
 Date addDays(Date date, int num) {
@@ -339,6 +373,8 @@ Date atMidnight(Date date) {
 }
 
 def scheduleUpdater(response, data) {
+	boolean possiblyNeedsRefetch = false
+	
     try {
         state.fetching = true
         state.queuedEvents = [:]
@@ -356,9 +392,9 @@ def scheduleUpdater(response, data) {
         if (debugLogging)
             log.debug "Response: " + result.items
     
-        if (result.items.length == 0) {
+        if (result.items == null || result.items.size() == 0) {
             log.error "Schedule query returned no data"
-            state.expectEmptyList = true
+			state.expectEmptyList = true
             return
         }
     
@@ -443,10 +479,13 @@ def scheduleUpdater(response, data) {
         }
     
         if (eventList == null || eventList.isEmpty()) {
-            state.expectEmptyList = true
+            possiblyNeedsRefetch = true
         }
         else {
             scheduleNextShabbatEvent()
+			if (state.nextEventTime == null) {
+				possiblyNeedsRefetch = true
+			}
         }
     
         if (debugLogging)
@@ -473,6 +512,20 @@ def scheduleUpdater(response, data) {
         
         state.modeAfterFetch = null
         state.queuedEvents = null
+		
+		if (possiblyNeedsRefetch) {
+			if (state.lookAhead == null || !state.lookAhead) {
+				state.lookAhead = true
+				fetchSchedule(data["test"], data["delay"], data["holiday"])
+			}
+			else {
+				state.lookAhead = false
+				state.expectEmptyList = true
+			}
+		}
+		else {
+			state.lookAhead = false
+		}
         
         scheduleFetchTask()
     }
@@ -531,8 +584,13 @@ def incrementForcedDate() {
         state.timeOverride = newTime.getTime()
         
         Object nextEventTime = state.nextEventTime
-        if (!(nextEventTime instanceof Date))
+        if (nextEventTime != null && !(nextEventTime instanceof Date))
             nextEventTime = toDateTime(nextEventTime.toString())
+			
+		if (nextEventTime == null) {
+			log.warn "nextEventTime is null"
+			return
+		}
         
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd")
         log.info "Time override is now ${sdf.format(newTime)}"
@@ -569,14 +627,13 @@ def scheduleNextShabbatEvent() {
     List eventList = state.eventList
     
     if ((eventList == null || eventList.isEmpty())) {
-        if (!state.expectEmptyList) {
+        state.nextEventType = null
+        state.nextEventTime = null
+        state.specialShabbat = null
+        
+        if (!state.fetching && !state.expectEmptyList) {
             // Re-fetch
             fetchSchedule()
-        }
-        else {
-            state.nextEventType = null
-            state.nextEventTime = null
-            state.specialShabbat = null
         }
         
         return
@@ -584,6 +641,8 @@ def scheduleNextShabbatEvent() {
     
     boolean hadOldEvents = false
     int mostRecentHolidayComp = 1
+    boolean scheduled = false
+	long lastTriggered = (state.lastTriggeredEventTime instanceof Number) ? state.lastTriggeredEventTime.longValue() : 0L
     while (!eventList.isEmpty()) {
         Map data = eventList.remove(0)
         if (debugLogging)
@@ -600,6 +659,11 @@ def scheduleNextShabbatEvent() {
             hadOldEvents = true
             if (debugLogging) log.debug "Old event found at ${eventTime}, current time is ${currentTime}"
         }
+		
+		boolean alreadyTriggered = !data["isTest"] &&
+            (currentEventType == CANDLES || currentEventType == HAVDALAH) &&
+            lastTriggered > 0L &&
+            eventTime.getTime() <= lastTriggered
         
         if (currentEventType == HOLIDAY) {
             if (!isRabbinicalHoliday(data.name)) {
@@ -654,6 +718,21 @@ def scheduleNextShabbatEvent() {
         }
         else {
             String type = data.type
+			
+			if (alreadyTriggered) {
+                if (debugLogging)
+                    log.debug "Skipping already-triggered ${type} event at ${eventTime}"
+                
+                if (type == HAVDALAH) {
+                    if (debugLogging) log.debug "calling specialHolidayEnd(false) ${state.specialHoliday}"
+                    specialHolidayEnd(false)
+                }
+                else {
+                    updateSpecialShabbat(false)
+                }
+                
+                continue
+            }
             
             if (old) {
                 if (debugLogging)
@@ -677,11 +756,20 @@ def scheduleNextShabbatEvent() {
             if (data["isTest"])
                 state.nextEventTest = true
             
-            if (eventList.isEmpty())
-                state.expectEmptyList = true
-            
             schedulePendingEvent()
+            scheduled = true
             break
+        }
+    }
+    
+    if (!scheduled) {
+        state.nextEventType = null
+        state.nextEventTime = null
+        state.specialShabbat = null
+        
+        if (!state.fetching && !state.expectEmptyList) {
+            // Re-fetch
+            fetchSchedule()
         }
     }
     
@@ -690,7 +778,6 @@ def scheduleNextShabbatEvent() {
     }
     
     if (eventList == null || eventList.isEmpty()) {
-        state.expectEmptyList = true
         state.initializing = false
     }
 }
@@ -844,7 +931,7 @@ def schedulePendingEvent() {
         log.debug "schedulePendingEvent Events remaining: ${eventList}"
     }
     
-    if ((eventList == null || eventList.isEmpty()) && !state.expectEmptyList) {
+    if (state.nextEventTime == null && (eventList == null || eventList.isEmpty()) && !state.fetching && !state.expectEmptyList) {
         // Re-fetch
         fetchSchedule()
     }
@@ -877,6 +964,7 @@ def shabbatStart() {
             log.debug "Not setting mode to " + startMode + " because mode is in " + notWhen
     }
     
+	recordTriggeredEvent()
     shabbatEventTriggered()
 }
 
@@ -927,6 +1015,7 @@ def shabbatEnd() {
     specialHolidayEnd()
     
     // Schedule the next event before restoring the previous type to avoid rescheduling the same pending event infinitely
+	recordTriggeredEvent()
     shabbatEventTriggered()
     
     restorePreviousType(HOLIDAY, true)
