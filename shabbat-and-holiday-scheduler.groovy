@@ -1,3 +1,12 @@
+/*
+ * Shabbat and Holiday Scheduler
+ *
+ * 2026-12-30: Rolling schedule window. Previously the schedule was fetched for the current calendar year only
+ * and refreshed once a year on January 1, which left nothing scheduled for the first Shabbat of a new year.
+ * Now a full fetch covers 30 days back through the look-ahead window (default 90 days), and a daily check
+ * between 1 and 5 AM appends any new candle-lighting, havdalah and holiday events without disturbing
+ * the events already queued or the one currently scheduled.
+ */
 import groovy.transform.Field
 import java.math.BigDecimal
 import java.util.Date
@@ -51,6 +60,12 @@ import java.text.SimpleDateFormat
 
 @Field static final Set fetchInProgress = new HashSet<>()
 
+// Rolling schedule window. A full fetch looks back this many days so in-progress holidays are picked up,
+// and every fetch looks ahead by the "Schedule Look-Ahead" preference (default 90 days).
+@Field static final int FULL_FETCH_LOOKBACK_DAYS = 30
+@Field static final int TOP_UP_OVERLAP_DAYS = 3
+@Field static final int DEFAULT_LOOKAHEAD_DAYS = 90
+
 @Field static final Pattern CHANUKAH_PATTERN = Pattern.compile("Chanukah: (\\d)")
 
 metadata {
@@ -102,6 +117,7 @@ preferences
         input name: "debugLogging", type: "bool", title: "Debug Logging", defaultValue: true
         input name: "refreshOnSave", type: "bool", title: "Refresh on Save", required: false, description: "If you don't know what this does, leave it turned ON", defaultValue: true
         input name: "shabbatstartoffset", type: "number", title: "Mode Switch Offset", required: false, defaultValue: 0, description: "Switch the Hub into Shabbat mode this many minutes before candle lighting"
+        input name: "lookaheadDays", type: "number", title: "Schedule Look-Ahead (days)", required: false, defaultValue: DEFAULT_LOOKAHEAD_DAYS, range: "14..365", description: "The schedule is checked daily and always kept this many days ahead"
     }
 }
 
@@ -183,11 +199,60 @@ def initialize() {
 }
 
 def scheduleFetchTask() {
-    String scheduleStr = String.format("%d %d %d 1 1 ?", random.nextInt(60), random.nextInt(59) + 1, random.nextInt(6))
+    // Daily, at a random time between 1:00 and 4:59 AM, so the schedule always stays a full look-ahead window ahead
+    // (previously this ran only once a year, on January 1, which left a gap at the year boundary)
+    String scheduleStr = String.format("%d %d %d * * ?", random.nextInt(60), random.nextInt(59) + 1, random.nextInt(4) + 1)
     if (debugLogging)
-        log.debug "schedule fetcher cron string is " + scheduleStr
+        log.debug "schedule top-up cron string is " + scheduleStr
     
-    schedule(scheduleStr, fetchSchedule, [overwrite: true])
+    schedule(scheduleStr, "topUpSchedule", [overwrite: true])
+}
+
+int scheduleLookaheadDays() {
+    int days = (settings?.lookaheadDays != null ? (settings.lookaheadDays as int) : DEFAULT_LOOKAHEAD_DAYS)
+    return Math.max(14, Math.min(365, days))
+}
+
+// Daily: fetch from just before the last event already known through today + look-ahead, and append only new events.
+// Events already queued (and the currently scheduled event) are left untouched.
+def topUpSchedule() {
+    fetchSchedule(null, -1, null, true)
+}
+
+def retryFetch(data) {
+    fetchSchedule(null, -1, null, data?.topUp as boolean)
+}
+
+boolean isTimedEvent(Map event) {
+    return event != null && !event["isTest"] && (event.type == CANDLES || event.type == HAVDALAH)
+}
+
+String eventKey(Map event) {
+    Date when = objectToDateTime(event.when)
+    return "${event.type}|${event.name}|${when?.getTime()}"
+}
+
+// The time of the last candle-lighting or havdalah already known, or null if nothing is known
+Long knownScheduleCutoff() {
+    Long cutoff = null
+    List eventList = state.eventList
+    if (eventList != null) {
+        for (event in eventList) {
+            if (isTimedEvent(event)) {
+                long t = objectToDateTime(event.when).getTime()
+                if (cutoff == null || t > cutoff)
+                    cutoff = t
+            }
+        }
+    }
+    
+    if (cutoff == null && state.nextEventTime != null) {
+        Date pending = objectToDateTime(state.nextEventTime)
+        if (pending != null)
+            cutoff = pending.getTime()
+    }
+    
+    return cutoff
 }
 
 def refresh() {
@@ -270,9 +335,9 @@ def testEvent(String eventType, BigDecimal delay, String holiday) {
     }
 }
 
-def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testHoliday=null) {
+def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testHoliday=null, boolean topUp=false) {
     if (debugLogging) {
-        log.debug "fetchSchedule testEventType=${testEventType}"
+        log.debug "fetchSchedule testEventType=${testEventType}, topUp=${topUp}"
     }
     
     synchronized (fetchInProgress) {
@@ -284,7 +349,6 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         }
     }
     
-    state.expectEmptyList = false
     TimeZone tz = location.timeZone
     BigDecimal latitude = location.latitude
     BigDecimal longitude = location.longitude
@@ -292,11 +356,34 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
     String geo = (tz != null && latitude != null && longitude != null ? "pos" : zip != null ? "zip" : "none")
     String locationParams = ""
     
-    Calendar cal = Calendar.getInstance()
-    if (state.timeOverride != null)
-        cal.setTimeInMillis(state.timeOverride)
+    long currentTime = state.timeOverride == null ? now() : state.timeOverride
+    Date today = atMidnight(new Date(currentTime))
+    Date endDate = addDays(today, scheduleLookaheadDays())
+    Date startDate = addDays(today, -FULL_FETCH_LOOKBACK_DAYS)
     
-    int year = cal.get(Calendar.YEAR)
+    if (topUp) {
+        Long cutoff = knownScheduleCutoff()
+        if (cutoff == null) {
+            // Nothing is known (e.g. the list ran out), so do a full fetch and rebuild the schedule
+            if (debugLogging) log.debug "fetchSchedule top-up has no known events, doing a full fetch"
+            topUp = false
+        }
+        else {
+            startDate = addDays(atMidnight(new Date(cutoff.longValue())), -TOP_UP_OVERLAP_DAYS)
+            if (!startDate.before(endDate)) {
+                if (debugLogging) log.debug "fetchSchedule top-up not needed, schedule already known through ${new Date(cutoff.longValue())}"
+                synchronized (fetchInProgress) {
+                    fetchInProgress.remove(device.id)
+                }
+                return
+            }
+        }
+    }
+    
+    SimpleDateFormat ymd = new SimpleDateFormat("yyyy-MM-dd")
+    if (tz != null) ymd.setTimeZone(tz)
+    String startStr = ymd.format(startDate)
+    String endStr = ymd.format(endDate)
     
     switch (geo) {
         case "pos":
@@ -309,15 +396,21 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         
         default:
             log.error "Could not determine location, no zip code or latitude/longitude/time zone is configured on the Hub"
+            synchronized (fetchInProgress) {
+                fetchInProgress.remove(device.id)
+            }
             return
     }
     
-    String url = String.format("https://www.hebcal.com/hebcal/?v=1&cfg=json&i=%s&maj=on&min=off&mod=off&nx=off&year=%d&month=x&s=off&leyning=off&ss=on&mf=off&c=on&geo=%s&%s&M=on&s=off&b=%d", (israel ? "on" : "off"), year, geo, locationParams, candlelightingoffset)
+    if (!topUp)
+        state.expectEmptyList = false
+    
+    String url = String.format("https://www.hebcal.com/hebcal/?v=1&cfg=json&i=%s&maj=on&min=off&mod=off&nx=off&start=%s&end=%s&s=off&leyning=off&ss=on&mf=off&c=on&geo=%s&%s&M=on&s=off&b=%d", (israel ? "on" : "off"), startStr, endStr, geo, locationParams, candlelightingoffset)
     
     if (debugLogging)
         log.debug "url is " + url
     
-    Map data = [test: testEventType, delay: testEventDelay, holiday: testHoliday]
+    Map data = [test: testEventType, delay: testEventDelay, holiday: testHoliday, topUp: topUp]
     httpGet(url, {response -> scheduleUpdater(response, data)})
 }
 
@@ -344,11 +437,12 @@ def scheduleUpdater(response, data) {
         state.queuedEvents = [:]
         if (response.getStatus() != 200) {
             log.error "Error fetching schedule data: ${response.getStatus()}: ${response.getErrorData()}"
-            state.expectEmptyList = true
+            if (!data["topUp"])
+                state.expectEmptyList = true
             if (debugLogging)
                 log.debug "Scheduling refetch in 30 minutes"
             
-            runIn(30 * 60, fetchSchedule)            
+            runIn(30 * 60, "retryFetch", [data: [topUp: data["topUp"] as boolean]])
             return
         }
     
@@ -356,20 +450,19 @@ def scheduleUpdater(response, data) {
         if (debugLogging)
             log.debug "Response: " + result.items
     
-        if (result.items.length == 0) {
-            log.error "Schedule query returned no data"
-            state.expectEmptyList = true
+        if (result.items == null || result.items.size() == 0) {
+            if (data["topUp"]) {
+                if (debugLogging) log.debug "Schedule top-up returned no new data"
+            }
+            else {
+                log.error "Schedule query returned no data"
+                state.expectEmptyList = true
+            }
             return
         }
     
-        List eventList = state.eventList
-        if (eventList == null) {
-            eventList = new ArrayList()
-            state.eventList = eventList
-        }
-        else {
-            eventList.clear()
-        }
+        // Parse into a fresh list; a full fetch replaces the queue, a top-up merges into it
+        List eventList = new ArrayList()
     
         for (item in result.items) {
             if (item.category == CANDLES || item.category == HAVDALAH)
@@ -411,7 +504,7 @@ def scheduleUpdater(response, data) {
                     else if (item.title == SHMINI_ATZERET) {
                         // There is no "Erev" shmini atzeret, so offset it manually
                         // Add it as one before the end because it needs to be before the candles event from the previous day
-                        eventList.add(eventList.size() - 1, [type: item.category, name: EREV + " " + item.title, when: addDays(eventDate, -1)])
+                        eventList.add(Math.max(0, eventList.size() - 1), [type: item.category, name: EREV + " " + item.title, when: addDays(eventDate, -1)])
                     }
                 }
                 else if (item.subcat == SHABBAT) {
@@ -421,10 +514,28 @@ def scheduleUpdater(response, data) {
                         Calendar offsetCal = Calendar.getInstance()
                         offsetCal.setTime(eventDate)
                         offsetCal.add(Calendar.DAY_OF_MONTH, -1)
-                        eventList.add(eventList.size() - 1, [type: SHABBAT, name: item.title, when: offsetCal.getTime()])
+                        eventList.add(Math.max(0, eventList.size() - 1), [type: SHABBAT, name: item.title, when: offsetCal.getTime()])
                     }
                 }
             }
+        }
+        
+        state.lastScheduleFetch = new Date(now()).toString()
+        
+        if (data["topUp"]) {
+            mergeTopUpEvents(eventList)
+            return
+        }
+        
+        List existingList = state.eventList
+        if (existingList == null) {
+            state.eventList = eventList
+        }
+        else {
+            existingList.clear()
+            existingList.addAll(eventList)
+            eventList = existingList
+            state.eventList = eventList
         }
         
         if (data["test"] != null) {
@@ -449,8 +560,9 @@ def scheduleUpdater(response, data) {
             scheduleNextShabbatEvent()
         }
     
+        updateScheduleThrough()
         if (debugLogging)
-            log.debug "Schedule fetch complete"
+            log.debug "Schedule fetch complete, known through ${state.scheduleThrough}"
     }
     finally {
         synchronized (fetchInProgress) {
@@ -476,6 +588,60 @@ def scheduleUpdater(response, data) {
         
         scheduleFetchTask()
     }
+}
+
+// Append newly fetched events after the last event already queued, skipping any already known
+void mergeTopUpEvents(List parsed) {
+    Long cutoff = knownScheduleCutoff()
+    List eventList = state.eventList
+    if (eventList == null)
+        eventList = new ArrayList()
+    
+    // Start after the last candle-lighting/havdalah in the fresh data that is at or before the cutoff.
+    // Anything between that and the next candle-lighting (Erev holiday, Shabbat HaGadol, etc.) belongs with the new events.
+    int startIdx = 0
+    if (cutoff != null) {
+        for (int i = 0; i < parsed.size(); i++) {
+            Map event = parsed.get(i)
+            if (isTimedEvent(event) && objectToDateTime(event.when).getTime() <= cutoff.longValue())
+                startIdx = i + 1
+        }
+    }
+    
+    Set known = new HashSet()
+    for (event in eventList)
+        known.add(eventKey(event))
+    
+    int added = 0
+    for (int i = startIdx; i < parsed.size(); i++) {
+        Map event = parsed.get(i)
+        if (cutoff != null && isTimedEvent(event) && objectToDateTime(event.when).getTime() <= cutoff.longValue())
+            continue
+        
+        if (known.add(eventKey(event))) {
+            eventList.add(event)
+            added++
+        }
+    }
+    
+    state.eventList = eventList
+    
+    if (added > 0) {
+        state.expectEmptyList = false
+        
+        // If nothing is scheduled right now (the queue had run out), schedule the next event
+        if (state.nextEventTime == null)
+            scheduleNextShabbatEvent()
+    }
+    
+    updateScheduleThrough()
+    if (debugLogging)
+        log.debug "Schedule top-up added ${added} events, ${eventList.size()} queued, known through ${state.scheduleThrough}"
+}
+
+void updateScheduleThrough() {
+    Long cutoff = knownScheduleCutoff()
+    state.scheduleThrough = (cutoff != null ? new Date(cutoff.longValue()).toString() : null)
 }
 
 void sendEventIfNotFetching(Map event) {
