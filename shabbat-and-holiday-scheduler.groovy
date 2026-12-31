@@ -172,22 +172,9 @@ def initialize() {
         if (debugLogging)
             log.debug "initialize(), state event list has data, not re-fetching"
         
-        try {
-            schedulePendingEvent()
-            schedulePendingRabbinicalHolidays()
-        }
-        finally {
-            scheduleFetchTask()
-        }
+        schedulePendingEvent()
+        schedulePendingRabbinicalHolidays()
     }
-}
-
-def scheduleFetchTask() {
-    String scheduleStr = String.format("%d %d %d 1 1 ?", random.nextInt(60), random.nextInt(59) + 1, random.nextInt(6))
-    if (debugLogging)
-        log.debug "schedule fetcher cron string is " + scheduleStr
-    
-    schedule(scheduleStr, fetchSchedule, [overwrite: true])
 }
 
 def refresh() {
@@ -226,6 +213,7 @@ void resetData() {
     state.pendingRabbinicalHolidays = null
     state.lookAhead = false
     state.lastTriggeredEventTime = null
+    state.exhaustedYear = null
 }
 
 void recordTriggeredEvent() {
@@ -281,6 +269,27 @@ def testEvent(String eventType, BigDecimal delay, String holiday) {
     }
 }
 
+void scheduleDelayedFetch() {
+    if (state.timeOverride != null) {
+        if (debugLogging)
+            log.debug "Time override active; fetching schedule immediately"
+        fetchSchedule()
+        return
+    }
+
+    // Record the exhausted year so fetchSchedule() jumps straight to year + 1
+    // without double-incrementing if the random delay crosses midnight into Jan 1
+    Calendar cal = Calendar.getInstance()
+    state.exhaustedYear = cal.get(Calendar.YEAR)
+
+    // Randomize between 1 minute and 3 hours (60 to 10,800 seconds)
+    int delaySeconds = 60 + random.nextInt((3 * 60 * 60) - 60)
+    if (debugLogging)
+        log.debug "Scheduling next-year fetch in ${delaySeconds} seconds"
+
+    runIn(delaySeconds, fetchSchedule, [overwrite: true])
+}
+
 def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testHoliday=null) {
     if (debugLogging) {
         log.debug "fetchSchedule testEventType=${testEventType}"
@@ -308,9 +317,16 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
         cal.setTimeInMillis(state.timeOverride)
     
     int year = cal.get(Calendar.YEAR)
-	if (state.lookAhead != null && state.lookAhead) {
-		year++
-	}
+    if (state.exhaustedYear != null) {
+        if (state.exhaustedYear == year) {
+            state.lookAhead = true
+        }
+        state.exhaustedYear = null
+    }
+
+    if (state.lookAhead != null && state.lookAhead) {
+        year++
+    }
     
     switch (geo) {
         case "pos":
@@ -348,11 +364,16 @@ def fetchSchedule(String testEventType=null, int testEventDelay=-1, String testH
 		state.lookAhead = false
 		state.expectEmptyList = true
 
-		if (debugLogging)
-			log.debug "Scheduling refetch in 30 minutes"
-
-		runIn(30 * 60, fetchSchedule)
+		rescheduleWithJitter()
 	}
+}
+
+void rescheduleWithJitter() {
+    int retrySeconds = (30 * 60) + random.nextInt(15 * 60)
+    if (debugLogging)
+        log.debug "Scheduling refetch in ${retrySeconds} seconds"
+
+    runIn(retrySeconds, fetchSchedule, [overwrite: true])
 }
 
 Date addDays(Date date, int num) {
@@ -381,10 +402,7 @@ def scheduleUpdater(response, data) {
         if (response.getStatus() != 200) {
             log.error "Error fetching schedule data: ${response.getStatus()}: ${response.getErrorData()}"
             state.expectEmptyList = true
-            if (debugLogging)
-                log.debug "Scheduling refetch in 30 minutes"
-            
-            runIn(30 * 60, fetchSchedule)            
+            rescheduleWithJitter()
             return
         }
     
@@ -526,8 +544,6 @@ def scheduleUpdater(response, data) {
 		else {
 			state.lookAhead = false
 		}
-        
-        scheduleFetchTask()
     }
 }
 
@@ -633,7 +649,7 @@ def scheduleNextShabbatEvent() {
         
         if (!state.fetching && !state.expectEmptyList) {
             // Re-fetch
-            fetchSchedule()
+            scheduleDelayedFetch()
         }
         
         return
@@ -769,7 +785,7 @@ def scheduleNextShabbatEvent() {
         
         if (!state.fetching && !state.expectEmptyList) {
             // Re-fetch
-            fetchSchedule()
+            scheduleDelayedFetch()
         }
     }
     
@@ -933,7 +949,7 @@ def schedulePendingEvent() {
     
     if (state.nextEventTime == null && (eventList == null || eventList.isEmpty()) && !state.fetching && !state.expectEmptyList) {
         // Re-fetch
-        fetchSchedule()
+        scheduleDelayedFetch()
     }
 }
 
